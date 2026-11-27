@@ -1,0 +1,16 @@
+aiogram>=3.22,<4
+openai>=1.99,<3
+pydantic>=2.10,<3
+python-dotenv>=1.1,<2
+httpx>=0.28,<1
+numpy>=1.26,<3
+scikit-learn>=1.5,<2
+google-api-python-client>=2.160,<3
+google-auth>=2.38,<3
+google-auth-httplib2>=0.2,<1
+httplib2>=0.22,<1
+gspread>=6.2,<7
+langfuse>=4.7,<5
+tzdata>=2025.2
+PyAudioWPatch>=0.2.12.7,<0.3; sys_platform == "win32"
+pytest>=8.3,<10
