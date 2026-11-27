@@ -2,8 +2,10 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -19,9 +21,10 @@ from .audio import TELEGRAM_LIMIT
 from .config import Settings, UserError
 from .drive import parse_drive_link
 from .inbox import Job
+from .private_store import MeetingArchive
 from .render import editorial, render, split_messages
 from .runtime import Runtime
-from .state import State
+from .state import MODES, State
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +32,10 @@ HELP = (
     "Отправьте голосовое, аудио, видео или кружок до 20 МБ. "
     "Для большой записи отправьте ссылку на файл Google Drive. "
     "Текст и файлы TXT или MD идут сразу в разбор.\n\n"
+    "В режиме консультанта отправляйте вопрос текстом или голосовым сообщением.\n\n"
+    "/mode - переключить режим\n"
+    "/clear - очистить историю диалога активного проекта\n"
+    "/sync - обновить базу знаний из Google Drive\n"
     "/project - выбрать проект и базу знаний\n"
     "/model - выбрать модель\n"
     "/status - показать настройки\n"
@@ -38,6 +45,7 @@ HELP = (
 ATTACHMENTS = F.voice | F.audio | F.video | F.video_note | F.document
 MEDIA_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".mp4", ".mov", ".webm", ".mkv", ".aac", ".flac"}
 TEXT_LIMIT = 1_000_000
+SYNC_PROGRESS_INTERVAL = 8
 
 
 def keyboard(rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
@@ -76,6 +84,7 @@ class MeetingBot:
         except ZoneInfoNotFoundError:
             raise UserError("Укажите TIMEZONE в формате Europe/Moscow.") from None
         self.state = State(self.settings.root / "logs" / "state.sqlite3")
+        self.archive = MeetingArchive(self.settings.root)
         self.active: set[int] = set()
         self.capacity = asyncio.Semaphore(self.settings.integer("MAX_CONCURRENT_RUNS", 2, 1, 10))
 
@@ -91,6 +100,9 @@ class MeetingBot:
         router.message.register(self.help, Command("start", "help"))
         router.message.register(self.project, Command("project"))
         router.message.register(self.model, Command("model"))
+        router.message.register(self.mode, Command("mode"))
+        router.message.register(self.clear, Command("clear"))
+        router.message.register(self.sync_drive, Command("sync"))
         router.message.register(self.status, Command("status"))
         router.message.register(self.attachment, ATTACHMENTS)
         router.message.register(self.text, F.text)
@@ -103,7 +115,10 @@ class MeetingBot:
         await message.answer(f"Ваш Telegram ID: {message.from_user.id}\n\n{HELP}")
 
     async def unsupported(self, message: Message) -> None:
-        await message.answer("Пришлите текст, аудио, видео или ссылку Google Drive. Справка в /help.")
+        if self.state.mode(message.from_user.id) == "consultant":
+            await message.answer("Пришлите вопрос текстом или голосовым сообщением. Справка в /help.")
+        else:
+            await message.answer("Пришлите текст, аудио, видео или ссылку Google Drive. Справка в /help.")
 
     async def project(self, message: Message, command: CommandObject) -> None:
         if command.args:
@@ -127,7 +142,74 @@ class MeetingBot:
             ("Свой провайдер", "choose:model_alias:custom"),
         ]))
 
+    async def mode(self, message: Message) -> None:
+        selected = MODES[self.state.mode(message.from_user.id)]
+        choices = [(label, f"choose:mode:{mode}") for mode, label in MODES.items()]
+        await message.answer(f"Текущий режим: {selected}. Выберите режим.", reply_markup=keyboard(choices))
+
+    async def clear(self, message: Message) -> None:
+        project_id, _ = self.selection(message.from_user.id)
+        self.runtime.consultant.clear(message.from_user.id, project_id)
+        await message.answer("История диалога активного проекта очищена.")
+
+    async def sync_drive(self, message: Message) -> None:
+        project_id, _ = self.selection(message.from_user.id)
+        project = self.settings.projects[project_id]
+        progress_message = await message.answer("Начинаю синхронизацию Google Drive.")
+        started_at = monotonic()
+        stage = "Подключаюсь к Google Drive."
+
+        def on_progress(text: str) -> None:
+            nonlocal stage
+            stage = editorial(" ".join(text.split()))
+
+        async def edit(text: str) -> bool:
+            if not isinstance(progress_message, Message):
+                return False
+            try:
+                async with asyncio.timeout(8):
+                    await progress_message.edit_text(text)
+                return True
+            except (TelegramAPIError, TimeoutError):
+                return False
+
+        async def show_progress() -> None:
+            while True:
+                await asyncio.sleep(SYNC_PROGRESS_INTERVAL)
+                elapsed = int(monotonic() - started_at)
+                await edit(f"Синхронизация Google Drive. Прошло {elapsed} с.\n{stage[:2000]}")
+
+        progress_task = asyncio.create_task(show_progress())
+        attachment = None
+        try:
+            result = await self.runtime.retriever.sync_drive(project_id, project, on_progress=on_progress)
+        except UserError as exc:
+            final = editorial(str(exc))
+        except Exception as exc:
+            logger.error("Сбой синхронизации Drive: %s", type(exc).__name__)
+            final = "Не удалось завершить синхронизацию. Ход обработки записан в logs/drive_sync.log."
+        else:
+            summary = (f"Индекс Google Drive обновлен. Загружено файлов: {result.indexed}.\n"
+                       f"Пропущено: {len(result.skipped)}.")
+            lines = [summary, *(f"- {editorial(name)}: {editorial(reason)}" for name, reason in result.skipped)]
+            report = "\n".join(lines)
+            if len(split_messages(report, 3500)) > 1:
+                final = summary + "\nСписок пропущенных файлов в отчете."
+                attachment = BufferedInputFile(report.encode("utf-8"), "sync-report.txt")
+            else:
+                final = report
+        finally:
+            progress_task.cancel()
+            await asyncio.gather(progress_task, return_exceptions=True)
+        if not await edit(final):
+            await message.answer(final)
+        if attachment is not None:
+            await message.answer_document(attachment)
+
     def set_choice(self, user_id: int, key: str, value: str) -> str:
+        if key == "mode" and value in MODES:
+            self.state.set_mode(user_id, value)
+            return f"Активный режим: {MODES[value]}."
         if key == "project_id":
             if value not in self.settings.projects:
                 return "Такого проекта нет. Откройте /project."
@@ -156,15 +238,20 @@ class MeetingBot:
         project, model = self.settings.projects[project_id], self.settings.model(alias)
         docs = bool(self.runtime.google.connected and project.google_doc_id)
         sheets = self.runtime.google.has_sheet(project)
+        count, synced = await self.runtime.retriever.drive_status(project_id, project)
+        synced_text = synced.astimezone(self.zone).strftime("%d.%m.%Y %H:%M") if synced else "еще не запускалась"
         langfuse = "настроен и локальный журнал включен" if self.runtime.telemetry.cloud else "локальный JSON-журнал"
         await message.answer("\n".join([
             f"Активный проект: {project_id} - {editorial(project.title)}",
+            f"Режим: {MODES[self.state.mode(message.from_user.id)]}",
             f"Модель: {editorial(model.name or alias)}",
             f"RAG: {self.runtime.retriever.mode}",
             f"Локальная база: {project.knowledge_dir}",
             f"Google API: {'сервисный аккаунт настроен' if self.runtime.google.connected else 'локальный режим'}",
             f"Google Docs: {'настроен' if docs else 'локальный справочник'}",
             f"Google Sheets: {'настроен' if sheets else 'локальный CSV'}",
+            f"Google Drive: файлов в индексе - {count}",
+            f"Последняя синхронизация: {synced_text}",
             f"Langfuse: {langfuse}",
         ]))
 
@@ -172,6 +259,9 @@ class MeetingBot:
         transcript = message.text
         if transcript.startswith("/"):
             await self.unsupported(message)
+            return
+        if self.state.mode(message.from_user.id) == "consultant":
+            await self.consult(bot, message.from_user.id, message.chat.id, transcript)
             return
 
         async def load(folder: Path) -> str:
@@ -186,6 +276,10 @@ class MeetingBot:
         await self.process(bot, message.from_user.id, message.chat.id, load, "Текст или Drive")
 
     async def attachment(self, message: Message, bot: Bot) -> None:
+        consultant = self.state.mode(message.from_user.id) == "consultant"
+        if consultant and message.voice is None:
+            await self.unsupported(message)
+            return
         media = message.voice or message.audio or message.video or message.video_note or message.document
         suffix = Path(getattr(media, "file_name", None) or "").suffix.lower()
         file_limit = TEXT_LIMIT if suffix in {".txt", ".md"} else TELEGRAM_LIMIT
@@ -193,7 +287,9 @@ class MeetingBot:
             await message.answer("Формат файла не поддерживается. Доступные входы указаны в /help.")
             return
         if media.file_size is not None and media.file_size > file_limit:
-            await message.answer("Файл слишком большой. Для медиа пришлите ссылку Google Drive.")
+            text = ("Голосовое сообщение больше 20 МБ. Пришлите вопрос текстом."
+                    if consultant else "Файл слишком большой. Для медиа пришлите ссылку Google Drive.")
+            await message.answer(text)
             return
 
         async def load(folder: Path) -> str:
@@ -201,7 +297,9 @@ class MeetingBot:
             try:
                 await bot.download(media, destination=target, timeout=90)
             except TelegramAPIError:
-                raise UserError("Не удалось скачать вложение. Для медиа можно использовать Google Drive.") from None
+                text = ("Не удалось скачать голосовое сообщение. Пришлите вопрос текстом."
+                        if consultant else "Не удалось скачать вложение. Для медиа можно использовать Google Drive.")
+                raise UserError(text) from None
             if target.stat().st_size > file_limit:
                 raise UserError("Файл превышает допустимый размер.")
             if suffix in {".txt", ".md"}:
@@ -211,7 +309,43 @@ class MeetingBot:
                     raise UserError("Сохраните текстовый файл в UTF-8.") from None
             return await self.runtime.stt.transcribe(target)
 
-        await self.process(bot, message.from_user.id, message.chat.id, load, "Вложение Telegram")
+        if consultant:
+            await self.consult(bot, message.from_user.id, message.chat.id, load)
+        else:
+            await self.process(bot, message.from_user.id, message.chat.id, load, "Вложение Telegram")
+
+    async def consult(
+        self, bot: Bot, user_id: int, chat_id: int, query: str | Callable[[Path], Awaitable[str]],
+    ) -> None:
+        if user_id in self.active:
+            await bot.send_message(chat_id, "Предыдущий запрос еще обрабатывается.")
+            return
+        self.active.add(user_id)
+        try:
+            project_id, alias = self.selection(user_id)
+            project, model = self.settings.projects[project_id], self.settings.model(alias)
+            async with self.capacity:
+                if isinstance(query, str):
+                    answer = await self.runtime.consultant.answer(user_id, project_id, project, model, query)
+                else:
+                    directory = self.settings.root / "recordings"
+                    directory.mkdir(parents=True, exist_ok=True)
+                    with TemporaryDirectory(prefix="question-", dir=directory) as folder:
+                        async with self.runtime.telemetry.run("Голосовой вопрос консультанта"):
+                            question = await query(Path(folder))
+                            answer = await self.runtime.consultant.answer(user_id, project_id, project, model, question)
+            if answer:
+                for part in split_messages(answer):
+                    await bot.send_message(chat_id, part)
+        except UserError as exc:
+            await bot.send_message(chat_id, str(exc))
+        except TelegramAPIError:
+            raise
+        except Exception as exc:
+            logger.error("Сбой консультанта: %s", type(exc).__name__)
+            await bot.send_message(chat_id, "Не удалось ответить на вопрос. Попробуйте еще раз.")
+        finally:
+            self.active.discard(user_id)
 
     async def process(
         self, bot: Bot, user_id: int, chat_id: int, load: Callable[[Path], Awaitable[str]],
@@ -242,7 +376,11 @@ class MeetingBot:
                         transcript = await load(Path(folder))
                         if len(transcript) > TEXT_LIMIT:
                             raise UserError("Транскрипт превышает лимит в 1 000 000 символов.")
-                        report = await self.runtime.pipeline.analyze(transcript, project, model)
+                        report = await self.runtime.pipeline.analyze(transcript, project, model, project_id=project_id)
+                        try:
+                            await asyncio.to_thread(self.archive.save, project_id, user_id, datetime.now(self.zone), transcript)
+                        except (OSError, UserError):
+                            logger.warning("Не удалось добавить транскрипт в локальный архив.")
             for part in split_messages(render(report, project.title)):
                 await bot.send_message(chat_id, part)
             await bot.send_document(chat_id, BufferedInputFile(transcript.encode("utf-8"), "transcript.txt"),
@@ -364,6 +502,18 @@ async def main() -> None:
     settings = Settings.load()
     if not settings.get("TELEGRAM_BOT_TOKEN") or not settings.allowed_users:
         raise UserError("Заполните TELEGRAM_BOT_TOKEN и ALLOWED_USER_IDS в .env.")
+    log_directory = settings.root / "logs"
+    try:
+        log_directory.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(log_directory / "drive_sync.log", maxBytes=2_000_000,
+                                      backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        drive_log = logging.getLogger("src.drive_files")
+        drive_log.addHandler(handler)
+        drive_log.setLevel(logging.INFO)
+        drive_log.propagate = False
+    except OSError:
+        logger.warning("Не удалось открыть локальный журнал синхронизации.")
     runtime = Runtime.build(settings)
     try:
         meeting_bot = MeetingBot(runtime)
@@ -376,6 +526,9 @@ async def main() -> None:
                 BotCommand(command="help", description="Справка"),
                 BotCommand(command="project", description="Выбор проекта"),
                 BotCommand(command="model", description="Выбор модели"),
+                BotCommand(command="mode", description="Переключить режим"),
+                BotCommand(command="clear", description="Очистить историю диалога"),
+                BotCommand(command="sync", description="Обновить базу из Google Drive"),
                 BotCommand(command="status", description="Настройки и подключения"),
             ])
             inbox = asyncio.create_task(meeting_bot.consume_inbox(bot))

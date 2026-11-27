@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 import csv
 from datetime import date
 import logging
@@ -8,11 +9,14 @@ from tempfile import NamedTemporaryFile
 
 import gspread
 from google.oauth2 import service_account
+from google.auth.transport.requests import AuthorizedSession
 from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 import httplib2
+from requests.exceptions import Timeout as SheetsTimeout
 
 from .config import Project, Settings, UserError
+from .drive_files import MAX_TEXT_CHARS, DriveDocument, DriveProgress, collect_drive_documents
 from .schemas import MeetingTask
 from .telemetry import Telemetry
 
@@ -85,6 +89,7 @@ def prevent_formula(value: str) -> str:
 class GoogleWorkspace:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.api_timeout = settings.integer("GOOGLE_API_TIMEOUT_SECONDS", 15, 1, 120)
         self.credentials = None
         path = settings.credentials
         if path.is_file():
@@ -104,38 +109,101 @@ class GoogleWorkspace:
     def service(self, name: str, version: str):
         if self.credentials is None:
             raise UserError("Настройте сервисный аккаунт Google.")
-        http = AuthorizedHttp(self.credentials, http=httplib2.Http(timeout=35))
+        http = AuthorizedHttp(self.credentials, http=httplib2.Http(timeout=self.api_timeout))
         try:
             return build(name, version, http=http, cache_discovery=False)
         except BaseException:
             http.close()
             raise
 
+    def sheets_client(self):
+        session = AuthorizedSession(self.credentials, refresh_timeout=self.api_timeout)
+        try:
+            client = gspread.authorize(self.credentials, session=session)
+            client.set_timeout((min(5, self.api_timeout), self.api_timeout))
+        except BaseException:
+            session.close()
+            raise
+        return client
+
     def sheet(self, project: Project):
-        client = gspread.authorize(self.credentials)
-        client.set_timeout(35)
+        client = self.sheets_client()
         return client.open_by_key(project.google_sheet_id).worksheet(project.google_sheet_tab)
 
-    def read_doc(self, document_id: str) -> str:
+    def read_drive_sheet(self, file_id: str, on_sheet: Callable[[str], None] | None = None) -> str:
+        client = self.sheets_client()
+        try:
+            blocks = []
+            length = 0
+            for worksheet in client.open_by_key(file_id).worksheets():
+                if on_sheet is not None:
+                    on_sheet(worksheet.title)
+                values = worksheet.get_all_values()
+                if not any(any(row) for row in values):
+                    continue
+                block = f"Лист: {worksheet.title}\n" + "\n".join(" | ".join(row) for row in values)
+                length += len(block) + 2
+                if length > MAX_TEXT_CHARS:
+                    raise UserError("извлечено больше 1 000 000 символов")
+                blocks.append(block)
+        finally:
+            client.http_client.session.close()
+        return "\n\n".join(blocks)
+
+    def drive_documents(
+        self, project: Project, *, progress: DriveProgress | None = None,
+    ) -> tuple[list[DriveDocument], list[tuple[str, str]]]:
+        if not self.connected:
+            raise UserError("Подключите сервисный аккаунт Google для синхронизации Drive.")
+        if not project.has_drive_sources:
+            raise UserError("Укажите папку или ID файлов Google Drive для активного проекта.")
+
+        def read_sheets(file_id: str) -> str:
+            if progress is None:
+                return self.read_drive_sheet(file_id)
+            caption = progress.latest[1]
+            return self.read_drive_sheet(file_id, lambda title: progress.update(f'{caption} Лист "{title}".'))
+
+        try:
+            with self.service("drive", "v3") as drive:
+                return collect_drive_documents(drive.files(), project, read_sheets, progress)
+        except UserError:
+            raise
+        except (TimeoutError, SheetsTimeout):
+            last = f" Последний этап - {progress.latest[1]}" if progress is not None else ""
+            raise UserError(f"Истекло время ожидания ответа Google.{last}") from None
+        except Exception as exc:
+            logger.warning("Ошибка обхода Google Drive: %s", type(exc).__name__)
+            raise UserError("Не удалось прочитать Google Drive. Проверьте ID и доступ сервисного аккаунта.") from None
+
+    def read_named_doc(self, document_id: str) -> tuple[str, str]:
         with self.service("docs", "v1") as docs:
             document = docs.documents().get(documentId=document_id, includeTabsContent=True).execute()
-        return extract_doc_text(document.get("tabs") or document.get("body", {}))
+        return (document.get("title") or "Google Docs",
+                extract_doc_text(document.get("tabs") or document.get("body", {})))
+
+    def read_doc(self, document_id: str) -> str:
+        return self.read_named_doc(document_id)[1]
+
+    def named_open_tasks(self, project: Project) -> list[tuple[str, str]]:
+        worksheet = self.sheet(project)
+        name = f"{worksheet.spreadsheet.title} / {worksheet.title}"
+        return [(name, text) for _, text in open_tasks(worksheet.get_all_values())]
 
     async def knowledge(self, project: Project, telemetry: Telemetry) -> list[tuple[str, str]]:
         documents = []
         if self.credentials and project.google_doc_id:
             try:
                 with telemetry.span("Чтение Google Docs"):
-                    text = await asyncio.to_thread(self.read_doc, project.google_doc_id)
+                    name, text = await asyncio.to_thread(self.read_named_doc, project.google_doc_id)
                     if text.strip():
-                        documents.append(("Google Docs", text))
+                        documents.append((name, text))
             except Exception:
                 logger.warning("Google Docs недоступен. Используется доступная часть базы знаний.")
         if self.has_sheet(project):
             try:
                 with telemetry.span("Чтение Google Sheets"):
-                    values = await asyncio.to_thread(lambda: self.sheet(project).get_all_values())
-                    documents.extend(open_tasks(values))
+                    documents.extend(await asyncio.to_thread(self.named_open_tasks, project))
             except Exception:
                 logger.warning("Google Sheets недоступен. Используется доступная часть базы знаний.")
         return documents

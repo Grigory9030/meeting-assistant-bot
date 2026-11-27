@@ -10,6 +10,9 @@ google-auth>=2.38,<3
 google-auth-httplib2>=0.2,<1
 httplib2>=0.22,<1
 gspread>=6.2,<7
+requests>=2.32,<3
+pypdf>=6,<8
+python-docx>=1.2,<2
 langfuse>=4.7,<5
 tzdata>=2025.2
 PyAudioWPatch>=0.2.12.7,<0.3; sys_platform == "win32"

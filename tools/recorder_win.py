@@ -155,7 +155,7 @@ async def run_local(settings: Settings, audio: Path, project_id: str, alias: str
         async with runtime.telemetry.run("Локальный разбор записи"):
             transcript = await runtime.stt.transcribe(audio)
             project = settings.projects[project_id]
-            report = await runtime.pipeline.analyze(transcript, project, settings.model(alias))
+            report = await runtime.pipeline.analyze(transcript, project, settings.model(alias), project_id=project_id)
         text_path = audio.with_suffix(".txt")
         report_path = audio.with_suffix(".md")
         text_path.write_text(transcript, encoding="utf-8")

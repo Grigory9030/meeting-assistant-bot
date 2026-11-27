@@ -27,3 +27,9 @@ class MeetingReport(StrictModel):
     open_questions: list[Line]
     risks: list[Line]
     verification_notes: list[Line] = Field(default_factory=list)
+
+
+class ConsultantReply(StrictModel):
+    answer: str = Field(min_length=1, max_length=6000)
+    source_ids: list[int] = Field(default_factory=list, max_length=12)
+    source_quotes: list[Line] = Field(default_factory=list, max_length=12)

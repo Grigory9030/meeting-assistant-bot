@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from .audio import Transcriber
 from .config import Settings
+from .consultant import Consultant
 from .drive import DriveDownloader
 from .google_sync import GoogleWorkspace
 from .llm import LLM
@@ -19,15 +20,17 @@ class Runtime:
     drive: DriveDownloader
     stt: Transcriber
     pipeline: Pipeline
+    consultant: Consultant
 
     @classmethod
     def build(cls, settings: Settings, *, rate_limit_retries: int = 0) -> "Runtime":
         telemetry = Telemetry(settings)
         google = GoogleWorkspace(settings)
         retriever = Retriever(settings, google, telemetry)
-        pipeline = Pipeline(LLM(telemetry, rate_limit_retries), retriever, telemetry, Prompts.load(settings.root))
+        client = LLM(telemetry, rate_limit_retries)
+        pipeline = Pipeline(client, retriever, telemetry, Prompts.load(settings.root))
         return cls(settings, telemetry, google, retriever, DriveDownloader(settings, google),
-                   Transcriber(settings, telemetry), pipeline)
+                   Transcriber(settings, telemetry), pipeline, Consultant(settings, retriever, client, telemetry))
 
     async def close(self) -> None:
         try:

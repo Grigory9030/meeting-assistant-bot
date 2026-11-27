@@ -49,6 +49,7 @@ class Telemetry:
     @contextmanager
     def span(
         self, name: str, *, model: str = "", version: str = "", kind: str = "span",
+        cloud_io: dict | None = None,
         **metadata,
     ) -> Iterator[dict]:
         start = perf_counter()
@@ -64,6 +65,8 @@ class Telemetry:
                 from langfuse import propagate_attributes
 
                 params = {"name": name, "as_type": kind, "metadata": metadata}
+                if cloud_io is not None and "input" in cloud_io:
+                    params["input"] = cloud_io["input"]
                 if version:
                     params["version"] = version
                 if model and kind in {"generation", "embedding"}:
@@ -98,6 +101,8 @@ class Telemetry:
             if observation is not None:
                 try:
                     details = {"output": {k: v for k, v in output.items() if k != "токены"}}
+                    if cloud_io is not None and "output" in cloud_io:
+                        details["output"] = cloud_io["output"]
                     if error:
                         details.update(level="ERROR", status_message=error)
                     if "токены" in output and kind in {"generation", "embedding"}:

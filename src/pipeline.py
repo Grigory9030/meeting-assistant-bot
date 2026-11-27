@@ -91,7 +91,8 @@ class Pipeline:
             return parse_report(raw, step)
 
     async def analyze(
-        self, transcript: str, project: Project, model: Model, *, baseline: bool = False,
+        self, transcript: str, project: Project, model: Model, *,
+        baseline: bool = False, project_id: str | None = None,
     ) -> MeetingReport:
         if not transcript.strip():
             raise UserError("Транскрипт пуст.")
@@ -102,7 +103,7 @@ class Pipeline:
                 return await self.call(
                     "v1_baseline", self.prompts.baseline, {"транскрипт": transcript}, model, "Базовый промпт",
                 )
-            documents = await self.retriever.documents(project)
+            documents = await self.retriever.documents(project, project_id=project_id)
             reports = []
             for segment in chunk_text(transcript, self.segment_size, min(700, self.segment_size // 5)):
                 context = [

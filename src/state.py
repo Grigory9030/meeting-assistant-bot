@@ -13,6 +13,7 @@ from .schemas import MeetingTask
 
 TASKS = TypeAdapter(list[MeetingTask])
 APPROVAL_TTL = 7 * 86400
+MODES = {"meeting": "Разбор встреч", "consultant": "Консультант"}
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,9 @@ class State:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS preferences (
                     user_id INTEGER PRIMARY KEY, project_id TEXT, model_alias TEXT
+                );
+                CREATE TABLE IF NOT EXISTS modes (
+                    user_id INTEGER PRIMARY KEY, mode TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS approvals (
                     id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
@@ -63,6 +67,20 @@ class State:
                 INSERT INTO preferences (user_id, {key}) VALUES (?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET {key} = excluded.{key}
             """, (user_id, value))
+
+    def mode(self, user_id: int) -> str:
+        with self.connect() as db:
+            row = db.execute("SELECT mode FROM modes WHERE user_id = ?", (user_id,)).fetchone()
+        return row[0] if row and row[0] in MODES else "meeting"
+
+    def set_mode(self, user_id: int, mode: str) -> None:
+        if mode not in MODES:
+            raise ValueError("Неизвестный режим бота.")
+        with self.connect() as db:
+            db.execute("""
+                INSERT INTO modes (user_id, mode) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET mode = excluded.mode
+            """, (user_id, mode))
 
     def create(
         self, user_id: int, chat_id: int, project_id: str, meeting_date: date,

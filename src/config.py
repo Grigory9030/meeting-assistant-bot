@@ -2,13 +2,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import os
 import re
+from typing import Annotated
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, field_validator
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ID = re.compile(r"[a-z0-9_-]{1,24}")
+DriveId = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Za-z0-9_-]{1,150}$")]
+FolderPrefix = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+DEFAULT_DRIVE_MAX_DEPTH = 2
 
 
 class UserError(Exception):
@@ -23,6 +27,19 @@ class Project(BaseModel):
     google_doc_id: str = ""
     google_sheet_id: str = ""
     google_sheet_tab: str = "Задачи"
+    google_drive_folder_id: DriveId | None = None
+    google_drive_file_ids: tuple[DriveId, ...] = ()
+    drive_max_depth: int = Field(default=DEFAULT_DRIVE_MAX_DEPTH, ge=0, le=DEFAULT_DRIVE_MAX_DEPTH)
+    drive_exclude_folders: tuple[FolderPrefix, ...] = ()
+
+    @field_validator("google_drive_folder_id", mode="before")
+    @classmethod
+    def empty_folder(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @property
+    def has_drive_sources(self) -> bool:
+        return bool(self.google_drive_folder_id or self.google_drive_file_ids)
 
     def knowledge_path(self, root: Path) -> Path:
         candidate = (root / self.knowledge_dir).resolve()
@@ -51,7 +68,17 @@ class Settings:
     def load(cls, root: Path = ROOT) -> "Settings":
         root = root.resolve()
         values = {**dotenv_values(root / ".env", interpolate=False), **os.environ}
-        demo = Project(title="Северная Линия", knowledge_dir="demo_data")
+        try:
+            demo = Project(
+                title="Северная Линия", knowledge_dir="demo_data",
+                google_drive_folder_id=str(values.get("GOOGLE_DRIVE_FOLDER_ID") or "").strip() or None,
+                google_drive_file_ids=tuple(
+                    item.strip() for item in str(values.get("GOOGLE_DRIVE_FILE_IDS") or "").split(",")
+                    if item.strip()
+                ),
+            )
+        except ValueError:
+            raise UserError("Проверьте GOOGLE_DRIVE_FOLDER_ID и GOOGLE_DRIVE_FILE_IDS в .env.") from None
         projects = {"demo": demo}
         path = root / "private_data" / "projects.json"
         if path.is_file():

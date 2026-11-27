@@ -35,6 +35,13 @@ def test_tfidf_cosine_ranking():
     assert list(tfidf_scores("", documents)) == [0, 0, 0]
 
 
+def test_tfidf_matches_russian_task_inflections():
+    documents = ["Обсуждение доставки", "План по задачам", "Перечень задач"]
+    for query in ("задачи", "задачам", "задач"):
+        scores = tfidf_scores(query, documents)
+        assert min(scores[1:]) > scores[0] + 0.15
+
+
 def test_embedding_fallback(tmp_path, monkeypatch):
     settings = Settings(tmp_path, {"EMBEDDINGS_API_KEY": "тест", "RAG_TOP_K": "1"}, {})
     retriever = Retriever(settings, GoogleWorkspace(settings), Telemetry(settings))

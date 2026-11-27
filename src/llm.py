@@ -4,6 +4,7 @@ import logging
 from typing import Protocol
 
 from openai import APIError, AsyncOpenAI, RateLimitError
+from pydantic import BaseModel
 
 from .config import Model, UserError
 from .schemas import MeetingReport
@@ -40,7 +41,10 @@ class LLM:
                 logger.warning("Лимит API для %s. Повтор запроса через %.1f с.", model.name, delay)
                 await asyncio.sleep(delay)
 
-    async def complete(self, prompt: str, payload: dict, model: Model, version: str, step: str) -> str:
+    async def complete(
+        self, prompt: str, payload: dict, model: Model, version: str, step: str, *,
+        schema: type[BaseModel] = MeetingReport,
+    ) -> str:
         if not (model.key and model.name and model.base_url):
             raise UserError("Заполните ключ, адрес и название выбранной модели в .env.")
         with self.telemetry.span(step, model=model.name, version=version, kind="generation") as event:
@@ -49,8 +53,7 @@ class LLM:
                 options["response_format"] = {"type": "json_object"}
             if model.extra_body:
                 options["extra_body"] = model.extra_body
-            schema = MeetingReport.model_json_schema()
-            system = prompt + "\n\nСхема JSON:\n" + json.dumps(schema, ensure_ascii=False)
+            system = prompt + "\n\nСхема JSON:\n" + json.dumps(schema.model_json_schema(), ensure_ascii=False)
             messages = [
                 {"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},

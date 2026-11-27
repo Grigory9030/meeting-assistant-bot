@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 /credentials/
+# Рабочие проекты, кэш Drive и архив встреч.
 /private_data/
 /recordings/
 /logs/
