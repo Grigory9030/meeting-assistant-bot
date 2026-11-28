@@ -96,14 +96,20 @@ class Settings:
     def get(self, key: str, default: str = "") -> str:
         return str(self.values.get(key) or default).strip()
 
-    def integer(self, key: str, default: int, minimum: int, maximum: int) -> int:
+    def integer(self, key: str, default: int, minimum: int, maximum: int | None = None) -> int:
         try:
             number = int(self.get(key, str(default)))
-            if minimum <= number <= maximum:
+            if number >= minimum and (maximum is None or number <= maximum):
                 return number
         except ValueError:
             pass
+        if maximum is None:
+            raise UserError(f"Укажите целое число {key} не меньше {minimum}.")
         raise UserError(f"Укажите {key} в диапазоне от {minimum} до {maximum}.")
+
+    @property
+    def drive_auto_sync_interval_minutes(self) -> int:
+        return self.integer("DRIVE_AUTO_SYNC_INTERVAL_MINUTES", 60, 0)
 
     @property
     def allowed_users(self) -> frozenset[int]:

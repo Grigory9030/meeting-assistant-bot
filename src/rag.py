@@ -8,7 +8,7 @@ import logging
 from pathlib import Path, PurePosixPath
 import re
 from time import monotonic
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 import numpy as np
 from openai import AsyncOpenAI
@@ -17,13 +17,16 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 from .config import DEFAULT_DRIVE_MAX_DEPTH, Project, Settings, UserError
-from .drive_files import LOCAL_SUFFIXES, MAX_FILE_BYTES, DriveDocument, DriveProgress, extract_file
+from .drive_files import (
+    LOCAL_SUFFIXES, MAX_FILE_BYTES, DriveDownload, DriveInventory, DriveManifest, DriveProgress, extract_file,
+)
 from .private_store import private_path, write_private_json
 from .telemetry import Telemetry
 from .vectors import LocalVectors, reciprocal_rank_fusion
 
 
 logger = logging.getLogger(__name__)
+DriveResult = TypeVar("DriveResult")
 
 TASK_OVERVIEW_MIN_SCORE = 0.20
 STATUS_FILE = re.compile(r"status|статус")
@@ -57,9 +60,13 @@ class KnowledgeSource(Protocol):
 
     async def knowledge(self, project: Project, telemetry: Telemetry) -> list[tuple[str, str]]: ...
 
+    def drive_inventory(self, project: Project, *, progress: DriveProgress | None = None) -> DriveInventory: ...
+
+    def prepare_drive_access(self, timeout: int) -> None: ...
+
     def drive_documents(
-        self, project: Project, *, progress: DriveProgress | None = None,
-    ) -> tuple[list[DriveDocument], list[tuple[str, str]]]: ...
+        self, project: Project, *, progress: DriveProgress | None = None, inventory: DriveInventory | None = None,
+    ) -> DriveDownload: ...
 
 
 class IndexedFile(BaseModel):
@@ -73,6 +80,12 @@ class DriveIndex(BaseModel):
     source_key: str
     synced_at: AwareDatetime
     files: list[IndexedFile]
+    manifest: DriveManifest | None = None
+
+
+class DriveCheck(BaseModel):
+    source_key: str
+    checked_at: AwareDatetime
 
 
 @dataclass(frozen=True)
@@ -237,6 +250,7 @@ class Retriever:
         ) if key else None
         self.top_k = settings.integer("RAG_TOP_K", 5, 1, 12)
         self._drive_syncs: dict[str, asyncio.Lock] = {}
+        self._manual_drive_syncs: set[str] = set()
         self._drive_workers: dict[str, asyncio.Task] = {}
         self._drive_idle_timeout = settings.integer("GOOGLE_SYNC_IDLE_TIMEOUT_SECONDS", 75, 1, 600)
 
@@ -248,6 +262,9 @@ class Retriever:
 
     def _drive_index_path(self, project_id: str) -> Path:
         return private_path(self.settings.root, "drive_cache", project_id, "index.json")
+
+    def _drive_check_path(self, project_id: str) -> Path:
+        return private_path(self.settings.root, "drive_cache", project_id, "check.json")
 
     @staticmethod
     def _source_key(project: Project) -> str:
@@ -273,10 +290,24 @@ class Retriever:
         index = await asyncio.to_thread(self._read_drive_index, project_id, project)
         return (len(index.files), index.synced_at) if index else (0, None)
 
-    def _write_drive_index(self, project_id: str, project: Project, documents: list[DriveDocument]) -> int | None:
+    async def drive_last_checked(self, project_id: str, project: Project) -> datetime | None:
+        if not self.google.connected or not project.has_drive_sources:
+            return None
+        try:
+            data = await asyncio.to_thread(self._drive_check_path(project_id).read_bytes)
+            check = DriveCheck.model_validate_json(data)
+            return check.checked_at if check.source_key == self._source_key(project) else None
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, UserError):
+            logger.warning("Не удалось прочитать время фоновой проверки Google Drive.")
+            return None
+
+    def _write_drive_index(self, project_id: str, project: Project, download: DriveDownload) -> int | None:
         files = [IndexedFile(file_id=doc.file_id, name=doc.name, text=doc.text, chunks=chunk_text(doc.text))
-                 for doc in documents]
-        index = DriveIndex(source_key=self._source_key(project), synced_at=datetime.now(timezone.utc), files=files)
+                 for doc in download.documents]
+        index = DriveIndex(source_key=self._source_key(project), synced_at=datetime.now(timezone.utc), files=files,
+                           manifest=download.manifest)
         write_private_json(self._drive_index_path(project_id), index.model_dump(mode="json"))
         if self.vectors is not None:
             try:
@@ -285,20 +316,11 @@ class Retriever:
                 logger.warning("Не удалось обновить векторы. Доступен TF-IDF (%s).", type(exc).__name__)
         return None
 
-    async def sync_drive(
-        self, project_id: str, project: Project, *, on_progress: Callable[[str], None] | None = None,
-    ) -> SyncResult:
-        lock = self._drive_syncs.setdefault(project_id, asyncio.Lock())
-        if lock.locked():
-            raise UserError("Синхронизация этого проекта уже идет.")
+    async def _drive_request(
+        self, project_id: str, progress: DriveProgress, request: Callable[[], DriveResult],
+    ) -> DriveResult:
         if project_id in self._drive_workers:
             raise UserError("Предыдущая синхронизация завершает запрос к Google. Повторите /sync чуть позже.")
-        loop = asyncio.get_running_loop()
-
-        def publish(text: str) -> None:
-            logging.getLogger("src.drive_files").info("%s. %s", project_id, text)
-            if on_progress is not None:
-                loop.call_soon_threadsafe(on_progress, text)
 
         def reap(task: asyncio.Task) -> None:
             if self._drive_workers.get(project_id) is task:
@@ -306,28 +328,48 @@ class Retriever:
             if not task.cancelled():
                 task.exception()
 
-        progress = DriveProgress(publish)
-        async with lock, self.telemetry.run("Синхронизация базы Google Drive") as event:
-            worker = asyncio.create_task(asyncio.to_thread(self.google.drive_documents, project, progress=progress))
-            self._drive_workers[project_id] = worker
-            worker.add_done_callback(reap)
-            try:
-                while not worker.done():
-                    updated, stage = progress.latest
-                    remaining = updated + self._drive_idle_timeout - monotonic()
-                    if remaining <= 0:
-                        progress.stopped.set()
-                        logging.getLogger("src.drive_files").warning("%s. Таймаут. %s", project_id, stage)
-                        event["таймаут"] = True
-                        raise UserError(f"Синхронизация прервана по таймауту. Последний этап - {stage}")
-                    await asyncio.wait({worker}, timeout=remaining)
-                documents, skipped = worker.result()
-            except asyncio.CancelledError:
-                progress.stopped.set()
-                raise
+        worker = asyncio.create_task(asyncio.to_thread(request))
+        self._drive_workers[project_id] = worker
+        worker.add_done_callback(reap)
+        try:
+            while not worker.done():
+                updated, stage = progress.latest
+                remaining = updated + self._drive_idle_timeout - monotonic()
+                if remaining <= 0:
+                    progress.stopped.set()
+                    logging.getLogger("src.drive_files").warning("%s. Таймаут. %s", project_id, stage)
+                    raise UserError(f"Синхронизация прервана по таймауту. Последний этап - {stage}")
+                await asyncio.wait({worker}, timeout=remaining)
+            return worker.result()
+        except asyncio.CancelledError:
+            progress.stopped.set()
+            raise
+        finally:
+            if worker.done():
+                reap(worker)
+
+    def _drive_progress(self, project_id: str, on_progress: Callable[[str], None] | None = None) -> DriveProgress:
+        loop = asyncio.get_running_loop()
+
+        def publish(text: str) -> None:
+            logging.getLogger("src.drive_files").info("%s. %s", project_id, text)
+            if on_progress is not None:
+                loop.call_soon_threadsafe(on_progress, text)
+
+        return DriveProgress(publish)
+
+    async def _download_drive(
+        self, project_id: str, project: Project, *, progress: DriveProgress, inventory: DriveInventory | None = None,
+    ) -> SyncResult:
+        async with self.telemetry.run("Синхронизация базы Google Drive", фон=inventory is not None) as event:
+            download = await self._drive_request(
+                project_id, progress,
+                lambda: self.google.drive_documents(project, progress=progress, inventory=inventory),
+            )
+            count = len(download.documents)
             phase = "Строю текстовый и векторный индексы" if self.vectors else "Сохраняю индекс"
-            publish(f"{phase}. Загружено файлов: {len(documents)}.")
-            write = asyncio.create_task(asyncio.to_thread(self._write_drive_index, project_id, project, documents))
+            progress.update(f"{phase}. Загружено файлов: {count}.")
+            write = asyncio.create_task(asyncio.to_thread(self._write_drive_index, project_id, project, download))
             try:
                 vectors = await asyncio.shield(write)
             except asyncio.CancelledError:
@@ -335,8 +377,60 @@ class Retriever:
                 raise
             except OSError:
                 raise UserError("Не удалось обновить локальный индекс Google Drive.") from None
-            event.update(файлы=len(documents), пропущено=len(skipped), векторы=vectors)
-            return SyncResult(len(documents), skipped, vectors)
+            event.update(файлы=count, пропущено=len(download.skipped), векторы=vectors)
+            return SyncResult(count, download.skipped, vectors)
+
+    async def sync_drive(
+        self, project_id: str, project: Project, *, on_progress: Callable[[str], None] | None = None,
+    ) -> SyncResult:
+        if project_id in self._manual_drive_syncs:
+            raise UserError("Синхронизация этого проекта уже идет.")
+        lock = self._drive_syncs.setdefault(project_id, asyncio.Lock())
+        self._manual_drive_syncs.add(project_id)
+        try:
+            if lock.locked() and on_progress is not None:
+                on_progress("Ожидаю завершения фоновой проверки Google Drive.")
+            async with lock:
+                return await self._download_drive(project_id, project, progress=self._drive_progress(project_id, on_progress))
+        finally:
+            self._manual_drive_syncs.discard(project_id)
+
+    async def check_drive(
+        self, project_id: str, project: Project, *, scheduled_at: float | None = None,
+    ) -> SyncResult | None:
+        if not (self.settings.drive_auto_sync_interval_minutes and self.google.connected and project.has_drive_sources):
+            return None
+        lock = self._drive_syncs.setdefault(project_id, asyncio.Lock())
+        if lock.locked() or project_id in self._manual_drive_syncs or project_id in self._drive_workers:
+            return None
+        async with lock:
+            if scheduled_at is not None:
+                lead = scheduled_at - monotonic()
+                if lead >= 1:
+                    try:
+                        await asyncio.to_thread(self.google.prepare_drive_access, int(lead))
+                    except Exception as exc:
+                        logger.warning("Не удалось заранее обновить токен Google Drive (%s).", type(exc).__name__)
+                await asyncio.sleep(max(0, scheduled_at - monotonic()))
+            async with self.telemetry.run("Фоновая проверка Google Drive", проект=project_id) as event:
+                progress_started = monotonic()
+                progress = self._drive_progress(project_id)
+                inventory = await self._drive_request(
+                    project_id, progress, lambda: self.google.drive_inventory(project, progress=progress),
+                )
+                checked_at = datetime.now(timezone.utc)
+                manifest = inventory.manifest()
+                index = await asyncio.to_thread(self._read_drive_index, project_id, project)
+                changed = index is None or index.manifest != manifest
+                event.update(изменения=changed, файлов=len(manifest), время_проверки=checked_at.isoformat(),
+                             проверка_сек=round(monotonic() - progress_started, 3))
+                check = DriveCheck(source_key=self._source_key(project), checked_at=checked_at)
+                await asyncio.to_thread(write_private_json, self._drive_check_path(project_id), check.model_dump(mode="json"))
+                if not changed:
+                    return None
+                return await self._download_drive(
+                    project_id, project, progress=self._drive_progress(project_id), inventory=inventory,
+                )
 
     async def documents(self, project: Project, *, project_id: str | None = None) -> list[KnowledgeDocument]:
         with self.telemetry.span("Загрузка базы знаний") as event:

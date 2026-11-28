@@ -11,7 +11,8 @@ import pytest
 
 from src.config import Project, Settings, UserError
 from src.drive_files import (
-    FOLDER, GOOGLE_DOC, GOOGLE_SHEET, DriveDocument, child_files, collect_drive_documents, download_file, extract_file,
+    FOLDER, GOOGLE_DOC, GOOGLE_SHEET, DriveDocument, DriveDownload, child_files, collect_drive_documents,
+    download_file, extract_file, scan_drive_files,
 )
 from src.google_sync import GoogleWorkspace
 from src.rag import IndexedFile, Retriever
@@ -103,7 +104,11 @@ def test_drive_listing_exports_pagination_and_depth(monkeypatch):
     sheets = MagicMock(return_value="Лист: Первый\nПлан | Пятница")
     project = Project(title="Учебная база", knowledge_dir="demo_data", google_drive_folder_id="root",
                       google_drive_file_ids=["doc", "plain", "extra"])
-    docs, skipped = collect_drive_documents(api, project, sheets)
+    inventory = scan_drive_files(api, project)
+    api.export_media.assert_not_called()
+    sheets.assert_not_called()
+    assert "modifiedTime" in api.list.call_args.kwargs["fields"]
+    docs, skipped = collect_drive_documents(api, project, sheets, inventory=inventory)
     results = {doc.file_id: doc for doc in docs}
     assert set(results) == set(payloads) | {"doc", "sheet"}
     assert results["pdf"].name == "Первый уровень/Второй уровень/справка.pdf"
@@ -134,10 +139,22 @@ def test_drive_respects_depth_and_case_insensitive_folder_prefixes(depth, expect
     project = Project(title="Проект", knowledge_dir="private_data/work", google_drive_folder_id="root",
                       drive_max_depth=depth, drive_exclude_folders=[" trainingArchive "])
 
-    docs, skipped = collect_drive_documents(api, project, MagicMock())
+    inventory = scan_drive_files(api, project, verify_root=False)
+    api.get.assert_not_called()
+    docs, skipped = collect_drive_documents(api, project, MagicMock(), inventory=inventory)
     assert [call.kwargs["q"].split("'")[1] for call in api.list.call_args_list] == expected_folders
     assert [doc.name for doc in docs] == (["Status"] if depth == 0 else ["Status", "Текущие документы/Guide"])
     assert ("TrainingArchive январь", "папка исключена по префиксу имени") in skipped
+
+
+def test_empty_metadata_list_requires_visible_root():
+    api = MagicMock()
+    api.list.return_value.execute.return_value = {"files": []}
+    api.get.return_value.execute.return_value = {"trashed": True, "mimeType": FOLDER}
+    project = Project(title="Учебная база", knowledge_dir="demo_data", google_drive_folder_id="root")
+    with pytest.raises(UserError, match="доступную папку"):
+        scan_drive_files(api, project, verify_root=False)
+    api.get.assert_called_once_with(fileId="root", fields="mimeType,trashed", supportsAllDrives=True)
 
 
 def test_sync_refreshes_cache_and_preserves_last_good_index_on_failure(tmp_path, monkeypatch):
@@ -148,9 +165,11 @@ def test_sync_refreshes_cache_and_preserves_last_good_index_on_failure(tmp_path,
     google.credentials = object()
     retriever = Retriever(settings, google, telemetry)
     load = MagicMock(side_effect=[
-        ([DriveDocument("old", "Памятка.md", "Как оформляется возврат товара")], []),
+        DriveDownload([DriveDocument("old", "Памятка.md", "Как оформляется возврат товара")], [], {}),
         UserError("Drive временно недоступен."),
-        ([DriveDocument("new", "Регламент.txt", "График отгрузки по вторникам")], [("фото.png", "нет текста")]),
+        DriveDownload(
+            [DriveDocument("new", "Регламент.txt", "График отгрузки по вторникам")], [("фото.png", "нет текста")], {},
+        ),
     ])
     monkeypatch.setattr(google, "drive_documents", load)
 
@@ -229,14 +248,14 @@ def test_drive_watchdog_preserves_index_when_progress_stops(tmp_path, monkeypatc
     entered = []
     updates = []
 
-    def download(_project, *, progress):
+    def download(_project, *, progress, inventory):
         if not entered:
             entered.append(progress)
-            return [DriveDocument("old", "Справочник.md", "Старый индекс")], []
+            return DriveDownload([DriveDocument("old", "Справочник.md", "Старый индекс")], [], {})
         progress.update("Файл 1/1 - отчет.pdf. Загрузка из Google Drive.")
         release.wait(timeout=5)
         progress.check()
-        return [DriveDocument("new", "отчет.pdf", "Новый индекс")], []
+        return DriveDownload([DriveDocument("new", "отчет.pdf", "Новый индекс")], [], {})
 
     monkeypatch.setattr(google, "drive_documents", download)
 

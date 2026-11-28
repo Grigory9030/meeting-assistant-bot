@@ -234,6 +234,7 @@ def test_telegram_mode_clear_voice_sync_and_status_use_normal_handlers(tmp_path)
     runtime.retriever.sync_drive = AsyncMock(return_value=SyncResult(1, [("фото.png", "формат не поддерживается")]))
     synced = datetime(2026, 11, 27, 12, tzinfo=timezone.utc)
     runtime.retriever.drive_status = AsyncMock(return_value=(1, synced))
+    runtime.retriever.drive_last_checked = AsyncMock(return_value=None)
     runtime.stt.transcribe = AsyncMock(return_value="Какой срок?")
     runtime.pipeline.analyze = AsyncMock(return_value=MeetingReport(
         summary=["Разобрали сроки."], decisions=[], tasks=[], open_questions=[], risks=[],
@@ -362,6 +363,7 @@ def test_telegram_sync_shows_progress_and_status_remains_available(tmp_path, mon
     runtime.telemetry = Telemetry(settings)
     runtime.google = GoogleWorkspace(settings)
     runtime.retriever.drive_status = AsyncMock(return_value=(329, None))
+    runtime.retriever.drive_last_checked = AsyncMock(return_value=None)
     app = MeetingBot(runtime)
     update = Message.model_validate({"message_id": 1, "date": 1700000000, "chat": {"id": 10, "type": "private"}})
     message = MagicMock()

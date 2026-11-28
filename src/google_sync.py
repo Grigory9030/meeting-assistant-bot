@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Callable
+from contextlib import closing, contextmanager
 import csv
 from datetime import date
 import logging
@@ -8,15 +9,19 @@ import os
 from tempfile import NamedTemporaryFile
 
 import gspread
+from google.auth.credentials import TokenState
 from google.oauth2 import service_account
 from google.auth.transport.requests import AuthorizedSession
-from google_auth_httplib2 import AuthorizedHttp
+from google_auth_httplib2 import AuthorizedHttp, Request
 from googleapiclient.discovery import build
 import httplib2
 from requests.exceptions import Timeout as SheetsTimeout
 
 from .config import Project, Settings, UserError
-from .drive_files import MAX_TEXT_CHARS, DriveDocument, DriveProgress, collect_drive_documents
+from .drive_files import (
+    MAX_TEXT_CHARS, DriveDownload, DriveInventory, DriveProgress, collect_drive_documents, scan_drive_files,
+    validate_drive_folder,
+)
 from .schemas import MeetingTask
 from .telemetry import Telemetry
 
@@ -150,23 +155,16 @@ class GoogleWorkspace:
             client.http_client.session.close()
         return "\n\n".join(blocks)
 
-    def drive_documents(
-        self, project: Project, *, progress: DriveProgress | None = None,
-    ) -> tuple[list[DriveDocument], list[tuple[str, str]]]:
+    @contextmanager
+    def _drive_files(self, project: Project, progress: DriveProgress | None):
         if not self.connected:
             raise UserError("Подключите сервисный аккаунт Google для синхронизации Drive.")
         if not project.has_drive_sources:
             raise UserError("Укажите папку или ID файлов Google Drive для активного проекта.")
 
-        def read_sheets(file_id: str) -> str:
-            if progress is None:
-                return self.read_drive_sheet(file_id)
-            caption = progress.latest[1]
-            return self.read_drive_sheet(file_id, lambda title: progress.update(f'{caption} Лист "{title}".'))
-
         try:
             with self.service("drive", "v3") as drive:
-                return collect_drive_documents(drive.files(), project, read_sheets, progress)
+                yield drive.files()
         except UserError:
             raise
         except (TimeoutError, SheetsTimeout):
@@ -175,6 +173,35 @@ class GoogleWorkspace:
         except Exception as exc:
             logger.warning("Ошибка обхода Google Drive: %s", type(exc).__name__)
             raise UserError("Не удалось прочитать Google Drive. Проверьте ID и доступ сервисного аккаунта.") from None
+
+    def drive_inventory(self, project: Project, *, progress: DriveProgress | None = None) -> DriveInventory:
+        with self._drive_files(project, progress) as files:
+            return scan_drive_files(files, project, progress, verify_root=False)
+
+    def prepare_drive_access(self, timeout: int) -> None:
+        if self.credentials is None or self.credentials.token_state is TokenState.FRESH:
+            return
+        with closing(httplib2.Http(timeout=min(self.api_timeout, timeout))) as http:
+            self.credentials.refresh(Request(http))
+
+    def drive_documents(
+        self, project: Project, *, progress: DriveProgress | None = None,
+        inventory: DriveInventory | None = None,
+    ) -> DriveDownload:
+        def read_sheets(file_id: str) -> str:
+            if progress is None:
+                return self.read_drive_sheet(file_id)
+            caption = progress.latest[1]
+            return self.read_drive_sheet(file_id, lambda title: progress.update(f'{caption} Лист "{title}".'))
+
+        with self._drive_files(project, progress) as files:
+            if inventory is None:
+                inventory = scan_drive_files(files, project, progress)
+            elif project.google_drive_folder_id:
+                validate_drive_folder(files, project.google_drive_folder_id, progress)
+            documents, skipped = collect_drive_documents(files, project, read_sheets, progress, inventory=inventory)
+        has_timeout = any(reason == "истекло время ожидания ответа Google" for _, reason in skipped)
+        return DriveDownload(documents, skipped, None if has_timeout else inventory.manifest())
 
     def read_named_doc(self, document_id: str) -> tuple[str, str]:
         with self.service("docs", "v1") as docs:

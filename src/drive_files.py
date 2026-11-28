@@ -12,7 +12,7 @@ from docx.table import Table
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 from gspread.exceptions import APIError as SheetsAPIError
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from requests.exceptions import Timeout as SheetsTimeout
@@ -33,7 +33,7 @@ MIME_SUFFIXES = {
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_DOCX_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CHARS = 1_000_000
-FILE_FIELDS = "id,name,mimeType,size,trashed"
+FILE_FIELDS = "id,name,modifiedTime,mimeType,size,trashed"
 logger = logging.getLogger(__name__)
 DRIVE_ID = TypeAdapter(DriveId)
 
@@ -64,6 +64,34 @@ class DriveDocument:
     file_id: str
     name: str
     text: str
+
+
+class DriveFileStamp(BaseModel):
+    name: str
+    modified_time: str | None
+    mime_type: str
+
+
+DriveManifest = dict[str, DriveFileStamp]
+
+
+@dataclass(frozen=True)
+class DriveInventory:
+    files: dict[str, tuple[str, dict]]
+    skipped: list[tuple[str, str]]
+
+    def manifest(self) -> DriveManifest:
+        return {
+            file_id: DriveFileStamp(name=label, modified_time=item.get("modifiedTime"), mime_type=item["mimeType"])
+            for file_id, (label, item) in self.files.items() if not item.get("trashed")
+        }
+
+
+@dataclass(frozen=True)
+class DriveDownload:
+    documents: list[DriveDocument]
+    skipped: list[tuple[str, str]]
+    manifest: DriveManifest | None
 
 
 def read_text_file(payload: bytes) -> str:
@@ -141,9 +169,17 @@ def child_files(files, folder_id: str, before_page: Callable[[int], None] | None
         seen_tokens.add(token)
 
 
-def collect_drive_documents(
-    files, project: Project, read_sheets: Callable[[str], str], progress: DriveProgress | None = None,
-) -> tuple[list[DriveDocument], list[tuple[str, str]]]:
+def validate_drive_folder(files, folder_id: str, progress: DriveProgress | None = None) -> None:
+    if progress is not None:
+        progress.update("Проверяю доступ к папке проекта.")
+    item = files.get(fileId=folder_id, fields="mimeType,trashed", supportsAllDrives=True).execute(num_retries=1)
+    if item.get("mimeType") != FOLDER or item.get("trashed"):
+        raise UserError("GOOGLE_DRIVE_FOLDER_ID должен указывать на доступную папку Google Drive.")
+
+
+def scan_drive_files(
+    files, project: Project, progress: DriveProgress | None = None, *, verify_root: bool = True,
+) -> DriveInventory:
     found: dict[str, tuple[str, dict]] = {}
     skipped: list[tuple[str, str]] = []
     excluded_prefixes = tuple(prefix.casefold() for prefix in project.drive_exclude_folders)
@@ -176,11 +212,11 @@ def collect_drive_documents(
                     skipped.append((label, "папка недоступна"))
 
     if project.google_drive_folder_id:
-        update("Проверяю доступ к папке проекта.")
-        item = file_info(project.google_drive_folder_id)
-        if item.get("mimeType") != FOLDER or item.get("trashed"):
-            raise UserError("GOOGLE_DRIVE_FOLDER_ID должен указывать на доступную папку Google Drive.")
+        if verify_root:
+            validate_drive_folder(files, project.google_drive_folder_id, progress)
         scan(project.google_drive_folder_id)
+        if not verify_root and not found:
+            validate_drive_folder(files, project.google_drive_folder_id, progress)
     for file_id in dict.fromkeys(project.google_drive_file_ids):
         if file_id in found:
             continue
@@ -192,6 +228,23 @@ def collect_drive_documents(
             if exc.resp.status not in {403, 404}:
                 raise
             skipped.append((file_id, "файл недоступен"))
+
+    if progress is not None:
+        progress.check()
+    return DriveInventory(found, skipped)
+
+
+def collect_drive_documents(
+    files, project: Project, read_sheets: Callable[[str], str], progress: DriveProgress | None = None,
+    *, inventory: DriveInventory | None = None,
+) -> tuple[list[DriveDocument], list[tuple[str, str]]]:
+    inventory = inventory if inventory is not None else scan_drive_files(files, project, progress)
+    found = inventory.files
+    skipped = inventory.skipped.copy()
+
+    def update(text: str) -> None:
+        if progress is not None:
+            progress.update(text)
 
     documents = []
     for number, (file_id, (label, item)) in enumerate(found.items(), start=1):

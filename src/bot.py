@@ -53,6 +53,8 @@ FORWARD_FIELDS = (
 MEDIA_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".mp4", ".mov", ".webm", ".mkv", ".aac", ".flac"}
 TEXT_LIMIT = 1_000_000
 SYNC_PROGRESS_INTERVAL = 8
+DRIVE_AUTO_SYNC_START_DELAY = 20
+DRIVE_AUTO_SYNC_AUTH_LEAD = 5
 
 
 def keyboard(rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
@@ -86,6 +88,7 @@ class MeetingBot:
         self.settings = runtime.settings
         self.allowed = self.settings.allowed_users
         self.default_model = self.settings.default_model
+        self.drive_auto_sync_minutes = self.settings.drive_auto_sync_interval_minutes
         try:
             self.zone = ZoneInfo(self.settings.get("TIMEZONE", "Europe/Moscow"))
         except ZoneInfoNotFoundError:
@@ -158,6 +161,23 @@ class MeetingBot:
         project_id, _ = self.selection(message.from_user.id)
         self.runtime.consultant.clear(message.from_user.id, project_id)
         await message.answer("История диалога активного проекта очищена.")
+
+    async def auto_sync_drive(self) -> None:
+        if not self.drive_auto_sync_minutes or not self.runtime.google.connected:
+            return
+        interval = self.drive_auto_sync_minutes * 60
+        scheduled_at = monotonic() + DRIVE_AUTO_SYNC_START_DELAY
+        while True:
+            await asyncio.sleep(max(0, scheduled_at - DRIVE_AUTO_SYNC_AUTH_LEAD - monotonic()))
+            project_ids = await asyncio.to_thread(lambda: {self.selection(user_id)[0] for user_id in self.allowed})
+            for project_id in sorted(project_ids):
+                project = self.settings.projects[project_id]
+                if project.has_drive_sources:
+                    try:
+                        await self.runtime.retriever.check_drive(project_id, project, scheduled_at=scheduled_at)
+                    except Exception as exc:
+                        logger.warning("Фоновая проверка Google Drive не завершилась (%s).", type(exc).__name__)
+            scheduled_at = max(monotonic(), scheduled_at + interval)
 
     async def sync_drive(self, message: Message) -> None:
         project_id, _ = self.selection(message.from_user.id)
@@ -247,8 +267,18 @@ class MeetingBot:
         project, model = self.settings.projects[project_id], self.settings.model(alias)
         docs = bool(self.runtime.google.connected and project.google_doc_id)
         sheets = self.runtime.google.has_sheet(project)
-        count, synced = await self.runtime.retriever.drive_status(project_id, project)
-        synced_text = synced.astimezone(self.zone).strftime("%d.%m.%Y %H:%M") if synced else "еще не запускалась"
+        (count, synced), checked = await asyncio.gather(
+            self.runtime.retriever.drive_status(project_id, project),
+            self.runtime.retriever.drive_last_checked(project_id, project),
+        )
+        synced_text = synced.astimezone(self.zone).strftime("%d.%m.%Y %H:%M:%S") if synced else "еще не было"
+        checked_text = checked.astimezone(self.zone).strftime("%d.%m.%Y %H:%M:%S") if checked else "еще не было"
+        if self.drive_auto_sync_minutes == 0:
+            auto_sync = "отключена (0 мин)"
+        elif not self.runtime.google.connected or not project.has_drive_sources:
+            auto_sync = f"каждые {self.drive_auto_sync_minutes} мин. Drive не настроен"
+        else:
+            auto_sync = f"каждые {self.drive_auto_sync_minutes} мин"
         langfuse = "настроен и локальный журнал включен" if self.runtime.telemetry.cloud else "локальный JSON-журнал"
         await message.answer("\n".join([
             f"Активный проект: {project_id} - {editorial(project.title)}",
@@ -260,7 +290,8 @@ class MeetingBot:
             f"Google Docs: {'настроен' if docs else 'локальный справочник'}",
             f"Google Sheets: {'настроен' if sheets else 'локальный CSV'}",
             f"Google Drive: файлов в индексе - {count}",
-            f"Последняя синхронизация: {synced_text}",
+            f"Автосинхронизация Drive: {auto_sync}. Последняя проверка: {checked_text}. "
+            f"Последнее обновление индекса: {synced_text}.",
             f"Langfuse: {langfuse}",
         ]))
 
@@ -592,12 +623,14 @@ async def main() -> None:
                 BotCommand(command="status", description="Настройки и подключения"),
             ])
             inbox = asyncio.create_task(meeting_bot.consume_inbox(bot))
+            auto_sync = asyncio.create_task(meeting_bot.auto_sync_drive())
             logger.warning("Бот запущен. Ожидаю сообщения.")
             try:
                 await dispatcher.start_polling(bot, close_bot_session=False, tasks_concurrency_limit=30)
             finally:
                 inbox.cancel()
-                await asyncio.gather(inbox, return_exceptions=True)
+                auto_sync.cancel()
+                await asyncio.gather(inbox, auto_sync, return_exceptions=True)
     finally:
         await runtime.close()
 
