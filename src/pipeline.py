@@ -108,7 +108,7 @@ class Pipeline:
             for segment in chunk_text(transcript, self.segment_size, min(700, self.segment_size // 5)):
                 context = [
                     {"источник": item.source, "текст": item.text}
-                    for item in await self.retriever.search(segment, documents)
+                    for item in await self.retriever.search(segment, documents, project_id=project_id)
                 ]
                 payload = {"транскрипт": segment, "контекст": context}
                 draft = await self.call("v2_extract", self.prompts.extract, payload, model, "Шаг 1")

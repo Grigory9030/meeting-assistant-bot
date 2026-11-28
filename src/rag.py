@@ -20,6 +20,7 @@ from .config import DEFAULT_DRIVE_MAX_DEPTH, Project, Settings, UserError
 from .drive_files import LOCAL_SUFFIXES, MAX_FILE_BYTES, DriveDocument, DriveProgress, extract_file
 from .private_store import private_path, write_private_json
 from .telemetry import Telemetry
+from .vectors import LocalVectors, reciprocal_rank_fusion
 
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ class Fragment:
     source: str
     text: str
     score: float = 0.0
+    search_type: str = ""
 
 
 class KnowledgeSource(Protocol):
@@ -77,6 +79,7 @@ class DriveIndex(BaseModel):
 class SyncResult:
     indexed: int
     skipped: list[tuple[str, str]]
+    vectors: int | None = None
 
 
 KnowledgeDocument = tuple[str, str] | IndexedFile
@@ -222,8 +225,10 @@ def scoped_task_candidates(fragments: list[Fragment], scopes: tuple[str, ...], t
 
 
 class Retriever:
-    def __init__(self, settings: Settings, google: KnowledgeSource, telemetry: Telemetry):
+    def __init__(self, settings: Settings, google: KnowledgeSource, telemetry: Telemetry,
+                 *, vectors: LocalVectors | None = None):
         self.settings, self.google, self.telemetry = settings, google, telemetry
+        self.vectors = vectors
         self.model = settings.get("EMBEDDINGS_MODEL", "text-embedding-3-small")
         key = settings.get("EMBEDDINGS_API_KEY")
         self.client = AsyncOpenAI(
@@ -237,6 +242,8 @@ class Retriever:
 
     @property
     def mode(self) -> str:
+        if self.vectors:
+            return "локальный гибридный RAG с резервом TF-IDF"
         return "API embeddings с резервом TF-IDF" if self.client else "локальный TF-IDF"
 
     def _drive_index_path(self, project_id: str) -> Path:
@@ -266,11 +273,17 @@ class Retriever:
         index = await asyncio.to_thread(self._read_drive_index, project_id, project)
         return (len(index.files), index.synced_at) if index else (0, None)
 
-    def _write_drive_index(self, project_id: str, project: Project, documents: list[DriveDocument]) -> None:
+    def _write_drive_index(self, project_id: str, project: Project, documents: list[DriveDocument]) -> int | None:
         files = [IndexedFile(file_id=doc.file_id, name=doc.name, text=doc.text, chunks=chunk_text(doc.text))
                  for doc in documents]
         index = DriveIndex(source_key=self._source_key(project), synced_at=datetime.now(timezone.utc), files=files)
         write_private_json(self._drive_index_path(project_id), index.model_dump(mode="json"))
+        if self.vectors is not None:
+            try:
+                return self.vectors.rebuild(project_id, [part for file in files for part in file.chunks])
+            except Exception as exc:
+                logger.warning("Не удалось обновить векторы. Доступен TF-IDF (%s).", type(exc).__name__)
+        return None
 
     async def sync_drive(
         self, project_id: str, project: Project, *, on_progress: Callable[[str], None] | None = None,
@@ -312,17 +325,18 @@ class Retriever:
             except asyncio.CancelledError:
                 progress.stopped.set()
                 raise
-            publish(f"Сохраняю индекс. Загружено файлов: {len(documents)}.")
+            phase = "Строю текстовый и векторный индексы" if self.vectors else "Сохраняю индекс"
+            publish(f"{phase}. Загружено файлов: {len(documents)}.")
             write = asyncio.create_task(asyncio.to_thread(self._write_drive_index, project_id, project, documents))
             try:
-                await asyncio.shield(write)
+                vectors = await asyncio.shield(write)
             except asyncio.CancelledError:
                 await asyncio.gather(write, return_exceptions=True)
                 raise
             except OSError:
                 raise UserError("Не удалось обновить локальный индекс Google Drive.") from None
-            event.update(файлы=len(documents), пропущено=len(skipped))
-            return SyncResult(len(documents), skipped)
+            event.update(файлы=len(documents), пропущено=len(skipped), векторы=vectors)
+            return SyncResult(len(documents), skipped, vectors)
 
     async def documents(self, project: Project, *, project_id: str | None = None) -> list[KnowledgeDocument]:
         with self.telemetry.span("Загрузка базы знаний") as event:
@@ -361,6 +375,7 @@ class Retriever:
 
     async def search(
         self, query: str, documents: list[KnowledgeDocument], *, task_scopes: tuple[str, ...] | None = None,
+        project_id: str | None = None,
     ) -> list[Fragment]:
         with self.telemetry.span("Поиск RAG") as event:
             fragments = []
@@ -377,29 +392,39 @@ class Retriever:
                 return []
             texts = [item.text for item in fragments]
             event["режим"] = "TF-IDF"
-            scores = None
-            if self.client:
+            lexical = await asyncio.to_thread(tfidf_scores, query, texts)
+            scores = lexical
+            search_type = "tfidf"
+            if self.vectors is not None and project_id is not None:
+                try:
+                    dense = await asyncio.to_thread(self.vectors.scores, project_id, query, texts)
+                    scores = reciprocal_rank_fusion(lexical, dense)
+                    event["режим"] = "hybrid"
+                    search_type = "hybrid"
+                except Exception as exc:
+                    event["резерв"] = type(exc).__name__
+            elif self.client:
                 try:
                     scores = await self.embedding_scores(query, texts)
                     event["режим"] = "API embeddings"
+                    search_type = "api"
                 except Exception:
                     event["резерв"] = "API embeddings недоступен"
-            if scores is None:
-                scores = await asyncio.to_thread(tfidf_scores, query, texts)
             indexes = [index for index in np.argsort(-scores, kind="stable")[:self.top_k] if scores[index] > 0]
-            if task_scopes is not None and event["режим"] == "TF-IDF":
+            if task_scopes is not None and search_type in {"tfidf", "hybrid"}:
                 if task_scopes:
                     scoped = await asyncio.to_thread(scoped_task_candidates, fragments, task_scopes, self.top_k)
                     preferred = list(dict.fromkeys([*scoped, *indexes]))[:self.top_k]
                 else:
-                    preferred = task_overview_candidates(fragments, scores, indexes, self.top_k)
+                    preferred = task_overview_candidates(fragments, lexical, indexes, self.top_k)
                 event["приоритетные_файлы"] = preferred != indexes
                 indexes = preferred
             ranked = [
-                Fragment(fragments[index].source, fragments[index].text, float(scores[index]))
+                Fragment(fragments[index].source, fragments[index].text, float(scores[index]), search_type)
                 for index in indexes
             ]
             event["найдено"] = len(ranked)
+            event["тип_поиска"] = search_type
             return ranked
 
     async def close(self) -> None:

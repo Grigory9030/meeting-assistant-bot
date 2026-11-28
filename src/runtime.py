@@ -9,6 +9,7 @@ from .llm import LLM
 from .pipeline import Pipeline, Prompts
 from .rag import Retriever
 from .telemetry import Telemetry
+from .vectors import LocalVectors
 
 
 @dataclass
@@ -26,7 +27,8 @@ class Runtime:
     def build(cls, settings: Settings, *, rate_limit_retries: int = 0) -> "Runtime":
         telemetry = Telemetry(settings)
         google = GoogleWorkspace(settings)
-        retriever = Retriever(settings, google, telemetry)
+        local = settings.get("RAG_LOCAL_EMBEDDINGS", "true").lower() in {"1", "true", "yes"}
+        retriever = Retriever(settings, google, telemetry, vectors=LocalVectors(settings) if local else None)
         client = LLM(telemetry, rate_limit_retries)
         pipeline = Pipeline(client, retriever, telemetry, Prompts.load(settings.root))
         return cls(settings, telemetry, google, retriever, DriveDownloader(settings, google),

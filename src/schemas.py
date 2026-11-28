@@ -33,3 +33,8 @@ class ConsultantReply(StrictModel):
     answer: str = Field(min_length=1, max_length=6000)
     source_ids: list[int] = Field(default_factory=list, max_length=12)
     source_quotes: list[Line] = Field(default_factory=list, max_length=12)
+
+
+class MixedConsultantReply(StrictModel):
+    project: ConsultantReply | None
+    web: ConsultantReply | None

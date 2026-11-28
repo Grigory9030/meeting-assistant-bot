@@ -94,9 +94,14 @@ def test_google_append_uses_raw_and_skips_existing(tmp_path, monkeypatch):
     )
 
 
-def test_whitelist_and_approval_normal_entry_points(tmp_path):
+@pytest.mark.parametrize(("project_id", "notice"), [
+    ("demo", "В демо-режиме задачи попадут в локальный файл logs/saved_tasks.csv."),
+    ("work", "Google Таблица для проекта не подключена - задачи сохранятся "
+             "в локальный файл logs/saved_tasks.csv."),
+])
+def test_whitelist_and_approval_normal_entry_points(tmp_path, project_id, notice):
     settings = Settings(tmp_path, {"ALLOWED_USER_IDS": "10", "DEEPSEEK_API_KEY": "тест"},
-                        {"demo": Project(title="Учебный", knowledge_dir="demo_data")})
+                        {project_id: Project(title="Учебный", knowledge_dir="demo_data")})
     runtime = MagicMock()
     runtime.settings = settings
     runtime.telemetry = Telemetry(settings)
@@ -105,6 +110,8 @@ def test_whitelist_and_approval_normal_entry_points(tmp_path):
         summary=["Обсудили остатки."], decisions=[], tasks=[TASK], open_questions=[], risks=[],
     ))
     app = MeetingBot(runtime)
+    app.state.set_mode(10, "meeting")
+    app.state.set_preference(10, "project_id", project_id)
     dp = Dispatcher()
     dp.include_router(app.router())
 
@@ -127,8 +134,9 @@ def test_whitelist_and_approval_normal_entry_points(tmp_path):
         runtime.pipeline.analyze.assert_awaited_once()
         assert not (tmp_path / "logs" / "saved_tasks.csv").exists()
         sent = [call.args[1] for call in send.await_args_list]
-        markup = next(item.reply_markup for item in sent if getattr(item, "reply_markup", None))
-        data = markup.inline_keyboard[0][0].callback_data
+        prompt = next(item for item in sent if getattr(item, "reply_markup", None))
+        assert prompt.text == f"Сохранить задачи этого разбора?\n{notice}"
+        data = prompt.reply_markup.inline_keyboard[0][0].callback_data
         callback = {
             "id": "callback", "chat_instance": "chat", "data": data,
             "from": {"id": 10, "is_bot": False, "first_name": "Тест"},

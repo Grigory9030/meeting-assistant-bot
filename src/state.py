@@ -13,7 +13,7 @@ from .schemas import MeetingTask
 
 TASKS = TypeAdapter(list[MeetingTask])
 APPROVAL_TTL = 7 * 86400
-MODES = {"meeting": "Разбор встреч", "consultant": "Консультант"}
+MODES = {"auto": "Авто", "meeting": "Разбор встреч", "consultant": "Консультант"}
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,7 @@ class State:
     def mode(self, user_id: int) -> str:
         with self.connect() as db:
             row = db.execute("SELECT mode FROM modes WHERE user_id = ?", (user_id,)).fetchone()
-        return row[0] if row and row[0] in MODES else "meeting"
+        return row[0] if row and row[0] in MODES else "auto"
 
     def set_mode(self, user_id: int, mode: str) -> None:
         if mode not in MODES:

@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 from aiogram import Bot, Dispatcher
@@ -7,13 +8,14 @@ from aiogram.types import Message, Update
 
 from src.bot import MeetingBot
 from src.config import Model, Project, ROOT, Settings
-from src.consultant import Consultant, NO_DATA, cited_indexes, task_scopes
+from src.consultant import Consultant, GENERAL_SOURCE, NO_DATA, cited_indexes, task_scopes
 from src.google_sync import GoogleWorkspace
-from src.llm import LLM
+from src.llm import AgentTurn, LLM, ToolCall
 from src.rag import Fragment, Retriever, SyncResult
 from src.schemas import ConsultantReply, MeetingReport
 from src.state import State
 from src.telemetry import Telemetry
+from src.web import WebItem
 
 
 PROJECT = Project(title="Учебный проект", knowledge_dir="demo_data")
@@ -29,6 +31,29 @@ def make_consultant(tmp_path, *, trace_content=False):
     retriever = Retriever(settings, GoogleWorkspace(settings), telemetry)
     client = AsyncMock()
     client.complete.return_value = '{"answer":"Отгрузка по вторникам.","source_ids":[1]}'
+
+    async def agent_turn(messages, model, version, *, tools, required, step):
+        payload = json.loads(messages[1]["content"])
+        if step == 1 and tools:
+            calls = []
+            for index, definition in enumerate(tools):
+                name = definition["function"]["name"]
+                if name == "fetch_webpage" and not payload["ссылки"]:
+                    continue
+                if name == "search_web" and not payload["внешний вопрос"]:
+                    continue
+                args = {"url": payload["ссылки"][0]} if name == "fetch_webpage" else {"query": payload["вопрос"]}
+                calls.append(ToolCall(str(index), name, json.dumps(args)))
+            return AgentTurn(calls=tuple(calls))
+        payload["фрагменты"] = [
+            item for msg in messages if msg["role"] == "tool"
+            for item in json.loads(msg["content"]).get("фрагменты", [])
+        ]
+        if not payload["фрагменты"] and payload["маршрут"] == "RAG":
+            return AgentTurn(json.dumps({"answer": NO_DATA}))
+        return AgentTurn(await client.complete(messages[0]["content"], payload, model, version, "Итог"))
+
+    client.agent_turn.side_effect = agent_turn
     return Consultant(settings, retriever, client, telemetry), client, telemetry
 
 
@@ -171,12 +196,19 @@ def test_consultant_uses_its_schema_and_generates_a_trace(tmp_path, monkeypatch)
     telemetry.cloud = MagicMock()
     context = MagicMock()
     api = context.__aenter__.return_value
-    api.chat.completions.create = AsyncMock(return_value=SimpleNamespace(
-        usage=SimpleNamespace(prompt_tokens=12, completion_tokens=4, total_tokens=16),
-        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
-            content='{"answer":"Задачу проверяют во вторник.","source_ids":[1]}',
-        ))],
-    ))
+    def response(content, calls):
+        return SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=12, completion_tokens=4, total_tokens=16),
+            choices=[SimpleNamespace(finish_reason="tool_calls" if calls else "stop",
+                                     message=SimpleNamespace(content=content, tool_calls=calls))],
+        )
+
+    call = SimpleNamespace(id="search", type="function",
+                           function=SimpleNamespace(name="search_knowledge_base",
+                                                    arguments='{"query":"Когда проверка?"}'))
+    api.chat.completions.create = AsyncMock(side_effect=[
+        response(None, [call]), response('{"answer":"Задачу проверяют во вторник.","source_ids":[1]}', []),
+    ])
     monkeypatch.setattr("src.llm.AsyncOpenAI", MagicMock(return_value=context))
     consultant.client = LLM(telemetry)
     consultant.retriever.search = AsyncMock(return_value=[Fragment("регламент.md", "Проверка во вторник")])
@@ -186,7 +218,7 @@ def test_consultant_uses_its_schema_and_generates_a_trace(tmp_path, monkeypatch)
     system_prompt = api.chat.completions.create.await_args.kwargs["messages"][0]["content"]
     assert "ConsultantReply" in system_prompt and "MeetingReport" not in system_prompt
     observations = [call.kwargs for call in telemetry.cloud.start_as_current_observation.call_args_list]
-    generation = next(item for item in observations if item["name"] == "LLM консультанта")
+    generation = next(item for item in observations if item["name"] == "Шаг агента")
     assert generation["model"] == MODEL.name and generation["version"].startswith("consultant_v1@")
     assert generation["as_type"] == "generation"
     telemetry.cloud.flush.assert_called_once()
@@ -231,16 +263,17 @@ def test_telegram_mode_clear_voice_sync_and_status_use_normal_handlers(tmp_path)
                 await dispatcher.feed_update(bot, Update.model_validate({"update_id": index, **payload}))
 
             try:
-                await update(1, message=message(1, text="Разобрали встречу"))
+                assert State(app.state.path).mode(10) == "auto"
+                await update(1, message=message(1, text="00:01 Разобрали встречу"))
                 runtime.pipeline.analyze.assert_awaited_once()
-                assert [item for item in app.archive.documents("demo", 10) if item[1] == "Разобрали встречу"]
+                assert [item for item in app.archive.documents("demo", 10) if item[1] == "00:01 Разобрали встречу"]
                 await update(2, message=message(2, text="/mode"))
                 markup = next(call.args[1].reply_markup for call in send.await_args_list
                               if getattr(call.args[1], "reply_markup", None))
-                assert [row[0].text for row in markup.inline_keyboard] == ["Разбор встреч", "Консультант"]
+                assert [row[0].text for row in markup.inline_keyboard] == ["Авто", "Разбор встреч", "Консультант"]
                 await update(3, callback_query={
                     "id": "mode-select", "chat_instance": "chat", "from": message(2)["from"],
-                    "message": message(2, text="Текущий режим"), "data": markup.inline_keyboard[1][0].callback_data,
+                    "message": message(2, text="Текущий режим"), "data": markup.inline_keyboard[2][0].callback_data,
                 })
                 assert State(app.state.path).mode(10) == "consultant"
                 link = "https://drive.google.com/file/d/abcdef123456/view"
@@ -263,7 +296,7 @@ def test_telegram_mode_clear_voice_sync_and_status_use_normal_handlers(tmp_path)
                 assert "фото.png: формат не поддерживается" in messages and "файлов в индексе - 1" in messages
                 await update(9, callback_query={
                     "id": "meeting-select", "chat_instance": "chat", "from": message(2)["from"],
-                    "message": message(2, text="Текущий режим"), "data": markup.inline_keyboard[0][0].callback_data,
+                    "message": message(2, text="Текущий режим"), "data": markup.inline_keyboard[1][0].callback_data,
                 })
                 await update(10, message=message(10, text="Еще одна встреча"))
                 assert runtime.pipeline.analyze.await_count == 2
@@ -271,6 +304,55 @@ def test_telegram_mode_clear_voice_sync_and_status_use_normal_handlers(tmp_path)
                 await old_session.close()
 
     asyncio.run(run())
+
+
+def test_public_routes_leave_private_documents_and_history_out_of_web_search(tmp_path):
+    consultant, client, telemetry = make_consultant(tmp_path)
+    consultant.retriever.documents = AsyncMock(return_value=[("план.md", "Срок проверки - пятница")])
+    consultant.web.search = AsyncMock(return_value=[
+        WebItem("https://example.org/release", "Релиз", "Вышла версия 2.0."),
+    ])
+    consultant.web.read = AsyncMock(return_value=WebItem("https://example.org/guide", "Инструкция", "Текст инструкции."))
+
+    async def run():
+        client.complete.return_value = '{"answer":"Срок - пятница.","source_ids":[1]}'
+        reply = await consultant.answer(10, "demo", PROJECT, MODEL, "Какой у нас срок проверки?")
+        assert reply.endswith("- план.md")
+        consultant.web.search.assert_not_awaited()
+
+        client.complete.return_value = '{"answer":"JOIN объединяет строки по условию."}'
+        reply = await consultant.answer(10, "demo", PROJECT, MODEL, "Объясни SQL JOIN")
+        assert reply.endswith(GENERAL_SOURCE)
+        payload = client.complete.await_args.args[1]
+        assert payload["фрагменты"] == payload["история"] == []
+        consultant.retriever.documents.assert_awaited_once()
+
+        client.complete.return_value = '{"answer":"Вышла версия 2.0.","source_ids":[1]}'
+        reply = await consultant.answer(10, "demo", PROJECT, MODEL, "Расскажи новости о Python")
+        assert reply.endswith("- https://example.org/release")
+        assert client.complete.await_args.args[1]["история"] == []
+        consultant.retriever.documents.assert_awaited_once()
+
+        client.complete.return_value = '{"answer":"На странице инструкция.","source_ids":[1]}'
+        reply = await consultant.answer(10, "demo", PROJECT, MODEL, "Прочитай https://example.org/guide")
+        assert reply.endswith("- https://example.org/guide")
+        consultant.web.read.assert_awaited_once_with("https://example.org/guide")
+
+        client.complete.return_value = (
+            '{"project":{"answer":"Секретный выдуманный срок.","source_ids":[2]},'
+            '"web":{"answer":"Вышла версия 2.0.","source_ids":[2]}}'
+        )
+        reply = await consultant.answer(
+            10, "demo", PROJECT, MODEL, "Какой у нас срок проверки и найди новости о Python",
+        )
+        consultant.web.search.assert_awaited_with("найди новости о Python")
+        assert NO_DATA in reply and "выдуманный" not in reply
+        assert "Источники - База проекта" in reply and "Источники - Интернет" in reply
+        assert reply.endswith("- https://example.org/release")
+
+    asyncio.run(run())
+    text = telemetry.path.read_text(encoding="utf-8")
+    assert all(f'"маршрут": "{route}"' in text for route in ("RAG", "web", "general", "RAG+web"))
 
 
 def test_telegram_sync_shows_progress_and_status_remains_available(tmp_path, monkeypatch):

@@ -17,22 +17,25 @@ from aiogram.types import (
     InlineKeyboardMarkup, Message,
 )
 
+from .agent import TaskDraft
 from .audio import TELEGRAM_LIMIT
-from .config import Settings, UserError
+from .config import Project, Settings, UserError
 from .drive import parse_drive_link
 from .inbox import Job
 from .private_store import MeetingArchive
 from .render import editorial, render, split_messages
+from .routing import meeting_text
+from .schemas import MeetingTask
 from .runtime import Runtime
 from .state import MODES, State
 
 
 logger = logging.getLogger(__name__)
 HELP = (
-    "Отправьте голосовое, аудио, видео или кружок до 20 МБ. "
-    "Для большой записи отправьте ссылку на файл Google Drive. "
-    "Текст и файлы TXT или MD идут сразу в разбор.\n\n"
-    "В режиме консультанта отправляйте вопрос текстом или голосовым сообщением.\n\n"
+    "В режиме \"Авто\" аудио, видео, кружки, TXT, MD, записи Google Drive, длинные транскрипты "
+    "и пересланные голосовые идут в разбор. Обычные голосовые длиннее минуты тоже идут в разбор. "
+    "Вопросы, веб-ссылки и обычные голосовые до минуты идут консультанту. "
+    "Для медиа больше 20 МБ отправьте ссылку Google Drive.\n\n"
     "/mode - переключить режим\n"
     "/clear - очистить историю диалога активного проекта\n"
     "/sync - обновить базу знаний из Google Drive\n"
@@ -43,6 +46,10 @@ HELP = (
     "Задачи сохраняются после вашего подтверждения под разбором."
 )
 ATTACHMENTS = F.voice | F.audio | F.video | F.video_note | F.document
+FORWARD_FIELDS = (
+    "forward_origin", "forward_date", "forward_from", "forward_from_chat", "forward_from_message_id",
+    "forward_sender_name", "forward_signature",
+)
 MEDIA_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".mp4", ".mov", ".webm", ".mkv", ".aac", ".flac"}
 TEXT_LIMIT = 1_000_000
 SYNC_PROGRESS_INTERVAL = 8
@@ -191,6 +198,8 @@ class MeetingBot:
         else:
             summary = (f"Индекс Google Drive обновлен. Загружено файлов: {result.indexed}.\n"
                        f"Пропущено: {len(result.skipped)}.")
+            if result.vectors is not None:
+                summary += f"\nВекторов в индексе: {result.vectors}."
             lines = [summary, *(f"- {editorial(name)}: {editorial(reason)}" for name, reason in result.skipped)]
             report = "\n".join(lines)
             if len(split_messages(report, 3500)) > 1:
@@ -260,7 +269,16 @@ class MeetingBot:
         if transcript.startswith("/"):
             await self.unsupported(message)
             return
-        if self.state.mode(message.from_user.id) == "consultant":
+        mode = self.state.mode(message.from_user.id)
+        if mode == "auto":
+            try:
+                link = parse_drive_link(transcript)
+            except UserError as exc:
+                await message.answer(str(exc))
+                return
+            if not meeting_text(transcript, drive=link is not None):
+                mode = "consultant"
+        if mode == "consultant":
             await self.consult(bot, message.from_user.id, message.chat.id, transcript)
             return
 
@@ -276,7 +294,13 @@ class MeetingBot:
         await self.process(bot, message.from_user.id, message.chat.id, load, "Текст или Drive")
 
     async def attachment(self, message: Message, bot: Bot) -> None:
-        consultant = self.state.mode(message.from_user.id) == "consultant"
+        mode = self.state.mode(message.from_user.id)
+        consultant = mode == "consultant"
+        if mode == "auto" and message.voice is not None and message.voice.duration <= 60:
+            forwarded = message.is_automatic_forward or any(
+                getattr(message, field, None) is not None for field in FORWARD_FIELDS
+            )
+            consultant = not forwarded
         if consultant and message.voice is None:
             await self.unsupported(message)
             return
@@ -324,17 +348,28 @@ class MeetingBot:
         try:
             project_id, alias = self.selection(user_id)
             project, model = self.settings.projects[project_id], self.settings.model(alias)
+            draft_shown = False
+
+            async def show_draft(draft: TaskDraft, question: str) -> None:
+                nonlocal draft_shown
+                await self.send_task_draft(bot, user_id, chat_id, project_id, project, draft, question)
+                draft_shown = True
+
             async with self.capacity:
                 if isinstance(query, str):
-                    answer = await self.runtime.consultant.answer(user_id, project_id, project, model, query)
+                    answer = await self.runtime.consultant.answer(
+                        user_id, project_id, project, model, query, on_proposal=show_draft,
+                    )
                 else:
                     directory = self.settings.root / "recordings"
                     directory.mkdir(parents=True, exist_ok=True)
                     with TemporaryDirectory(prefix="question-", dir=directory) as folder:
                         async with self.runtime.telemetry.run("Голосовой вопрос консультанта"):
                             question = await query(Path(folder))
-                            answer = await self.runtime.consultant.answer(user_id, project_id, project, model, question)
-            if answer:
+                            answer = await self.runtime.consultant.answer(
+                                user_id, project_id, project, model, question, on_proposal=show_draft,
+                            )
+            if answer and not draft_shown:
                 for part in split_messages(answer):
                     await bot.send_message(chat_id, part)
         except UserError as exc:
@@ -346,6 +381,27 @@ class MeetingBot:
             await bot.send_message(chat_id, "Не удалось ответить на вопрос. Попробуйте еще раз.")
         finally:
             self.active.discard(user_id)
+
+    async def send_task_draft(
+        self, bot: Bot, user_id: int, chat_id: int, project_id: str, project: Project, draft: TaskDraft, question: str,
+    ) -> None:
+        title = editorial(draft.title.strip())
+        details = editorial((draft.details or "").strip())
+        owner = editorial((draft.owner or "").strip()) or None
+        deadline = editorial((draft.deadline or "").strip()) or None
+        task = MeetingTask(task=f"{title}\n{details}" if details else title, owner=owner, deadline=deadline,
+                           quote=question[:1600], status="needs_clarification")
+        approval = self.state.create(user_id, chat_id, project_id, datetime.now(self.zone).date(), [task])
+        destination = "Google Sheets" if self.runtime.google.has_sheet(project) else "локальный CSV"
+        lines = ["Черновик задачи", f"Задача: {title}", f"Ответственный: {owner or 'не указан'}",
+                 f"Срок: {deadline or 'не указан'}"]
+        if details:
+            lines.append(f"Детали: {details}")
+        lines.append(f"Место записи после подтверждения: {destination}.")
+        await bot.send_message(chat_id, "\n".join(lines), reply_markup=keyboard([
+            ("Подтвердить запись", f"approve:save:{approval}"),
+            ("Отмена", f"approve:cancel:{approval}"),
+        ]))
 
     async def process(
         self, bot: Bot, user_id: int, chat_id: int, load: Callable[[Path], Awaitable[str]],
@@ -389,7 +445,11 @@ class MeetingBot:
                 approval = self.state.create(user_id, chat_id, project_id, datetime.now(self.zone).date(), report.tasks)
                 prompt = "Сохранить задачи этого разбора?"
                 if not self.runtime.google.has_sheet(project):
-                    prompt += "\nВ демо-режиме задачи попадут в локальный файл logs/saved_tasks.csv."
+                    if project_id == "demo":
+                        prompt += "\nВ демо-режиме задачи попадут в локальный файл logs/saved_tasks.csv."
+                    else:
+                        prompt += ("\nGoogle Таблица для проекта не подключена - задачи сохранятся "
+                                   "в локальный файл logs/saved_tasks.csv.")
                 await bot.send_message(chat_id, prompt, reply_markup=keyboard([
                     ("Записать задачи в Google Sheets", f"approve:save:{approval}"),
                     ("Отмена", f"approve:cancel:{approval}"),
@@ -514,7 +574,7 @@ async def main() -> None:
         drive_log.propagate = False
     except OSError:
         logger.warning("Не удалось открыть локальный журнал синхронизации.")
-    runtime = Runtime.build(settings)
+    runtime = Runtime.build(settings, rate_limit_retries=1)
     try:
         meeting_bot = MeetingBot(runtime)
         dispatcher = Dispatcher()
